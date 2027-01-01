@@ -1,18 +1,20 @@
 #![windows_subsystem = "windows"]
 mod core;
 mod look;
+mod paint;
 mod quick;
 mod setup;
 mod sys;
 mod ui;
 
 use crate::core::{Action, Core, Msg, Phase, View};
-use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -22,28 +24,69 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_APP,
 };
 
-/// What the worker, the tray and the window share.
+/// What the worker, the tray and the main thread share.
 #[derive(Default)]
-pub struct Shared {
+struct Shared {
     view: Mutex<View>,
     show: AtomicBool,
-    close: AtomicBool,
     exit: AtomicBool,
-    /// Set while the window exists.
-    window: Mutex<Option<eframe::egui::Context>>,
+    window: Mutex<Option<Window>>,
     thread: u32,
+}
+
+/// The process that draws. It ends when its pipe closes, so it never outlives this one.
+struct Window {
+    id: u32,
+    pipe: ChildStdin,
+    sent: String,
+    end: JoinHandle<()>,
+}
+
+impl Window {
+    fn show(&mut self, view: &Mutex<View>) {
+        let Ok(line) = serde_json::to_string(&*view.lock().unwrap()) else { return };
+        if line != self.sent {
+            let _ = writeln!(self.pipe, "{line}");
+            self.sent = line;
+        }
+    }
 }
 
 impl Shared {
     fn wake(&self) {
-        if let Some(w) = &*self.window.lock().unwrap() {
-            w.request_repaint();
+        if let Some(w) = &mut *self.window.lock().unwrap() {
+            w.show(&self.view);
         }
         let _ = unsafe { PostThreadMessageW(self.thread, WM_APP, WPARAM(0), LPARAM(0)) };
     }
+
+    fn open(self: &Arc<Self>, tx: Sender<Msg>) -> std::io::Result<()> {
+        let mut window = self.window.lock().unwrap();
+        if let Some(w) = &mut *window {
+            return writeln!(w.pipe);
+        }
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("--window")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let (id, said, shared) = (child.id(), child.stdout.take().unwrap(), self.clone());
+        let pipe = child.stdin.take().unwrap();
+        let end = std::thread::spawn(move || {
+            for line in BufReader::new(said).lines().map_while(Result::ok) {
+                if let Ok(msg) = serde_json::from_str(&line) {
+                    let _ = tx.send(msg);
+                }
+            }
+            let _ = child.wait();
+            shared.window.lock().unwrap().take_if(|w| w.id == id);
+        });
+        window.insert(Window { id, pipe, sent: String::new(), end }).show(&self.view);
+        Ok(())
+    }
 }
 
-pub struct Tray {
+struct Tray {
     icon: TrayIcon,
     said: &'static str,
 }
@@ -61,9 +104,10 @@ impl Tray {
         let clicked = shared.clone();
         TrayIconEvent::set_event_handler(Some(move |e| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                let open = clicked.window.lock().unwrap().is_some();
-                if open { &clicked.close } else { &clicked.show }.store(true, Relaxed);
-                clicked.wake();
+                if clicked.window.lock().unwrap().take().is_none() {
+                    clicked.show.store(true, Relaxed);
+                    clicked.wake();
+                }
             }
         }));
         let open = open.id().clone();
@@ -103,9 +147,9 @@ fn main() {
     let result = match args.first().and_then(|a| a.to_str()) {
         Some("--install") => sys::install().map(drop),
         Some("--uninstall") => uninstall(),
-        _ if !installed => setup::run().map_err(Into::into),
-        Some("--tray") => app(vec![], false, args.get(1).is_some_and(|a| a == "--android")),
-        _ => app(args.iter().filter_map(|a| std::path::absolute(a).ok()).collect(), true, false),
+        Some("--window") => ui::window(),
+        _ if !installed => setup::run(),
+        _ => app(args.iter().filter_map(|a| std::path::absolute(a).ok()).collect()),
     };
     if let Err(e) = result {
         rfd::MessageDialog::new().set_title("RustDrop").set_description(e.to_string()).show();
@@ -121,56 +165,25 @@ fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
     if sure == rfd::MessageDialogResult::Yes { sys::uninstall() } else { Ok(()) }
 }
 
-/// Lives in the tray. The window and its graphics driver are loaded only while it is open.
-fn app(files: Vec<PathBuf>, show: bool, android: bool) -> Result<(), Box<dyn std::error::Error>> {
-    if show && sys::hand_over(&files) {
+/// Lives in the tray, without anything that only a window needs.
+fn app(files: Vec<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    if sys::hand_over(&files) {
         return Ok(());
     }
     let (tx, rx) = channel();
-    if show {
-        sys::listen(tx.clone())?;
-    } else if !(0..50).any(|_| {
-        // The process this one replaces is still leaving.
-        std::thread::sleep(Duration::from_millis(100));
-        sys::listen(tx.clone()).is_ok()
-    }) {
-        return Ok(());
-    }
+    sys::listen(tx.clone())?;
     if !files.is_empty() {
         let _ = tx.send(Msg::Add(files));
     }
-    if android {
-        let _ = tx.send(Msg::Android(true));
-    }
     let shared =
-        Arc::new(Shared { show: show.into(), thread: unsafe { GetCurrentThreadId() }, ..Default::default() });
-    let tray = Rc::new(RefCell::new(Tray::new(tx.clone(), shared.clone())?));
+        Arc::new(Shared { show: true.into(), thread: unsafe { GetCurrentThreadId() }, ..Default::default() });
+    let mut tray = Tray::new(tx.clone(), shared.clone())?;
     let (worker_tx, worker_shared) = (tx.clone(), shared.clone());
     std::thread::spawn(move || work(worker_tx, rx, worker_shared));
     while !shared.exit.load(Relaxed) {
-        tray.borrow_mut().update(&shared);
+        tray.update(&shared);
         if shared.show.swap(false, Relaxed) {
-            ui::open(ui::App { tx: tx.clone(), shared: shared.clone(), tray: tray.clone() })?;
-            shared.close.store(false, Relaxed);
-            let (idle, android) = {
-                let v = shared.view.lock().unwrap();
-                let busy = v.job.is_some() || v.incoming.is_some() || !v.asks.is_empty() || !v.files.is_empty();
-                (v.phase == Phase::Off && !busy, v.android)
-            };
-            if idle && !shared.show.load(Relaxed) && !shared.exit.load(Relaxed) {
-                // The graphics driver stays loaded until a process ends, so a fresh one does the waiting.
-                let _ = tx.send(Msg::Quit); // says goodbye to the phones first
-                for _ in 0..300 {
-                    if shared.exit.load(Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let mut next = std::process::Command::new(std::env::current_exe()?);
-                next.arg("--tray").args(android.then_some("--android")).spawn()?;
-                return Ok(());
-            }
-            continue;
+            shared.open(tx.clone())?;
         }
         let mut message = MSG::default();
         unsafe {
@@ -180,6 +193,11 @@ fn app(files: Vec<PathBuf>, show: bool, android: bool) -> Result<(), Box<dyn std
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+    let window = shared.window.lock().unwrap().take();
+    if let Some(w) = window {
+        drop(w.pipe);
+        let _ = w.end.join(); // an installer may be waiting to replace the program file
     }
     Ok(())
 }

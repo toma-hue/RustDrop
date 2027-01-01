@@ -1,7 +1,8 @@
 //! The installer: three short lessons, then one click.
 use crate::look::*;
+use crate::paint::{open, Screen};
 use crate::sys;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Stroke, Ui, ViewportCommand as Cmd};
+use egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Stroke, Ui, ViewportCommand as Cmd};
 use std::sync::mpsc::{channel, Receiver};
 
 const PAGES: [(&str, &str); 6] = [
@@ -34,12 +35,14 @@ struct Setup {
     error: String,
 }
 
-pub fn run() -> eframe::Result {
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     open("RustDrop Setup", vec2(560.0, 440.0), false, |ctx| {
-        let png = eframe::icon_data::from_png_bytes(include_bytes!("../assets/on.png")).expect("bundled icon");
-        let size = [png.width as usize, png.height as usize];
-        let image = egui::ColorImage::from_rgba_unmultiplied(size, &png.rgba);
-        Setup { icon: ctx.load_texture("icon", image, Default::default()), page: 0, work: None, error: String::new() }
+        let mut png = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/on.png"))).read_info().unwrap();
+        let mut rgba = vec![0; png.output_buffer_size().unwrap()];
+        let info = png.next_frame(&mut rgba).expect("bundled icon");
+        let image = egui::ColorImage::from_rgba_unmultiplied([info.width as usize, info.height as usize], &rgba);
+        let icon = ctx.load_texture("icon", image, Default::default());
+        Box::new(Setup { icon, page: 0, work: None, error: String::new() })
     })
 }
 
@@ -140,8 +143,8 @@ impl Setup {
     }
 }
 
-impl eframe::App for Setup {
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+impl Screen for Setup {
+    fn ui(&mut self, ui: &mut Ui) {
         if let Some(result) = self.work.as_ref().and_then(|w| w.try_recv().ok()) {
             self.work = None;
             match result {

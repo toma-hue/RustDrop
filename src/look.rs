@@ -1,10 +1,5 @@
 //! The shared look of both windows: system font, quiet surfaces, one blue accent.
-use eframe::egui::{self, vec2, Align2, Color32, FontFamily, FontId, Pos2, Sense, Stroke, StrokeKind, Ui, Vec2};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+use egui::{self, vec2, Align2, Color32, FontFamily, FontId, Pos2, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 pub const BLUE: Color32 = Color32::from_rgb(0, 113, 227);
 pub const GREEN: Color32 = Color32::from_rgb(52, 199, 89);
@@ -45,12 +40,14 @@ pub fn plain(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
-fn style(ctx: &egui::Context) -> std::io::Result<()> {
+pub fn style(ctx: &egui::Context) -> std::io::Result<()> {
     let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let mut fonts = egui::FontDefinitions::empty();
     for (name, file) in [("text", "segoeui.ttf"), ("bold", "seguisb.ttf")] {
-        let data = std::fs::read(format!(r"{windows}\Fonts\{file}"))?;
-        fonts.font_data.insert(name.into(), egui::FontData::from_owned(data).into());
+        // Mapped, so the copy Windows already holds serves here too. Windows never changes these files while they are open.
+        let file = std::fs::File::open(format!(r"{windows}\Fonts\{file}"))?;
+        let data = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&file)? }));
+        fonts.font_data.insert(name.into(), egui::FontData::from_static(data).into());
     }
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         fonts.families.insert(family, vec!["text".into()]);
@@ -65,52 +62,6 @@ fn style(ctx: &egui::Context) -> std::io::Result<()> {
             if s.visuals.dark_mode { Color32::from_rgb(28, 28, 30) } else { Color32::from_rgb(245, 245, 247) };
     });
     Ok(())
-}
-
-/// Opens a borderless rounded window and returns once it is closed. Nothing of it stays in memory after that.
-pub fn open<A: eframe::App + 'static>(
-    title: &str,
-    size: Vec2,
-    by_the_tray: bool,
-    make: impl FnOnce(&egui::Context) -> A + 'static,
-) -> eframe::Result {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/on.png")).expect("bundled icon");
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size(size)
-        .with_resizable(false)
-        .with_decorations(false)
-        .with_icon(icon)
-        .with_visible(true);
-    if by_the_tray {
-        let mut area = RECT::default();
-        let scale = unsafe {
-            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&raw mut area as _), Default::default());
-            GetDpiForSystem() as f32 / 96.0
-        };
-        let corner = egui::pos2(area.right as f32 / scale, area.bottom as f32 / scale);
-        viewport = viewport.with_position(corner - size - vec2(12.0, 12.0)).with_taskbar(false).with_always_on_top();
-    }
-    let options =
-        eframe::NativeOptions { viewport, centered: !by_the_tray, run_and_return: true, ..Default::default() };
-    eframe::run_native(
-        title,
-        options,
-        Box::new(move |cc| {
-            style(&cc.egui_ctx)?;
-            if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) {
-                let round = DWMWCP_ROUND;
-                let _ = unsafe {
-                    DwmSetWindowAttribute(
-                        HWND(h.hwnd.get() as _),
-                        DWMWA_WINDOW_CORNER_PREFERENCE,
-                        &raw const round as _,
-                        size_of_val(&round) as u32,
-                    )
-                };
-            }
-            Ok(Box::new(make(&cc.egui_ctx)))
-        }),
-    )
 }
 
 /// The empty top of a borderless window moves it.

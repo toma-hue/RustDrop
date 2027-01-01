@@ -1,27 +1,44 @@
 use crate::core::{android, summary, target, Msg, Phase, View};
 use crate::look::*;
-use crate::{sys, Shared, Tray};
-use eframe::egui::{self, vec2, Align, Layout, Sense, TextFormat, Ui, ViewportCommand as Cmd};
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use crate::paint::{open, Screen};
+use crate::sys;
+use egui::{vec2, Align, Layout, Sense, TextFormat, Ui, ViewportCommand as Cmd};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 
-pub struct App {
-    pub tx: Sender<Msg>,
-    pub shared: Arc<Shared>,
-    pub tray: Rc<RefCell<Tray>>,
+struct App {
+    view: Arc<Mutex<View>>,
 }
 
-pub fn open(app: App) -> eframe::Result {
-    let shared = app.shared.clone();
-    let result = crate::look::open("RustDrop", vec2(360.0, 600.0), true, move |ctx| {
-        *app.shared.window.lock().unwrap() = Some(ctx.clone());
-        app
-    });
-    *shared.window.lock().unwrap() = None;
-    result
+/// The window is a process of its own, so closing it frees all it used while transfers go on.
+/// It reads what to show from stdin, one `View` per line, and writes what the user does to stdout.
+pub fn window() -> Result<(), Box<dyn std::error::Error>> {
+    let mut first = String::new();
+    if std::io::stdin().read_line(&mut first)? == 0 {
+        return Ok(());
+    }
+    let view = Arc::new(Mutex::new(serde_json::from_str(&first)?));
+    open("RustDrop", vec2(360.0, 600.0), true, move |ctx| {
+        let (ctx, seen) = (ctx.clone(), view.clone());
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines().map_while(Result::ok) {
+                match serde_json::from_str(&line) {
+                    Ok(v) => *seen.lock().unwrap() = v,
+                    Err(_) => ctx.send_viewport_cmd(Cmd::Focus), // an empty line: asked for again
+                }
+                ctx.request_repaint();
+            }
+            ctx.send_viewport_cmd(Cmd::Close);
+            ctx.request_repaint();
+        });
+        Box::new(App { view })
+    })
+}
+
+fn tell(msg: &Msg) {
+    if let Ok(line) = serde_json::to_string(msg) {
+        let _ = writeln!(std::io::stdout(), "{line}");
+    }
 }
 
 fn size(bytes: u64) -> String {
@@ -60,14 +77,13 @@ fn switch_row(ui: &mut Ui, name: &str, about: &str, on: bool, enabled: bool) -> 
 
 impl App {
     fn say(&self, msg: Msg) {
-        let _ = self.tx.send(msg);
+        tell(&msg);
     }
 
     fn pick(&self) {
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(|| {
             if let Some(files) = rfd::FileDialog::new().set_title("Choose files to send").pick_files() {
-                let _ = tx.send(Msg::Add(files));
+                tell(&Msg::Add(files));
             }
         });
     }
@@ -263,18 +279,8 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if self.shared.exit.load(Relaxed) || self.shared.close.swap(false, Relaxed) {
-            ctx.send_viewport_cmd(Cmd::Close);
-        }
-        if self.shared.show.swap(false, Relaxed) {
-            ctx.send_viewport_cmd(Cmd::Focus);
-        }
-        self.tray.borrow_mut().update(&self.shared);
-    }
-
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+impl Screen for App {
+    fn ui(&mut self, ui: &mut Ui) {
         let dropped: Vec<std::path::PathBuf> =
             ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().into()).collect());
         if !dropped.is_empty() {
@@ -283,7 +289,7 @@ impl eframe::App for App {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             ui.ctx().send_viewport_cmd(Cmd::Close);
         }
-        let v = self.shared.view.lock().unwrap().clone();
+        let v = self.view.lock().unwrap().clone();
         egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(18.0)).show(ui, |ui| {
             draggable(ui, 48.0);
             self.header(ui, &v);

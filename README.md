@@ -71,13 +71,16 @@ A notification tells you when a transfer is done. Click it to open the file. Pro
 
 ## Light on your PC
 
-| RustDrop 0.3.0 | CPU | Private memory |
-|---|---|---|
-| By the clock, all off | 0.0% | 2.6 MB |
-| By the clock, Android on | 0.0% | 2.9 MB |
-| Window open, Android on | 0.0% | 65 MB |
+The window is a separate process, drawn by the processor instead of the graphics card. Closing it frees everything it used.
 
-Measured on one Windows 11 PC with 16 threads, over 8 to 12 seconds, with no transfer running. AirDrop hasn't been measured, and nekodrop's own service and app are not included.
+| RustDrop 0.4.0, private memory | Window open | By the clock |
+|---|---|---|
+| All off | 7.4 MB | 3.1 MB |
+| Android on | 8.1 MB | 2.6 MB |
+| iPhone on | 9 MB | 3 MB |
+| iPhone on, nekodrop included | 40 MB | 35 MB |
+
+nekodrop's service uses about 8 MB even when everything is off. CPU was 0% when idle and about 0.2% while looking for devices. Measured once on one Windows 11 PC with 16 threads, over a few seconds each, with no transfer running.
 
 ## Build it yourself
 

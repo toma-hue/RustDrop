@@ -1,4 +1,5 @@
 //! Every decision RustDrop takes, with no radio, process or window in it, so it can be tested offline.
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ const WAIT: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_secs(30);
 const OFFLINE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub enum Phase {
     #[default]
     Off,
@@ -19,7 +20,7 @@ pub enum Phase {
 }
 
 /// What Windows is connected to when RustDrop starts.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Wifi {
     Name(String),
     /// No Wi-Fi to lose (cable, or already offline).
@@ -28,6 +29,7 @@ pub enum Wifi {
     Hidden,
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Msg {
     On(Wifi),
     Off,
@@ -63,7 +65,7 @@ pub enum Action {
     Exit,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
     pub to: String,
@@ -74,7 +76,7 @@ pub struct Job {
     pub total: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ask {
     pub id: String,
     pub sender: String,
@@ -84,7 +86,7 @@ pub struct Ask {
 }
 
 /// What the window shows.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct View {
     /// Quick Share is on. It uses the network this PC is already on.
     pub android: bool,
