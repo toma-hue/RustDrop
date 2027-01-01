@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod core;
 mod look;
+mod quick;
 mod setup;
 mod sys;
 mod ui;
@@ -80,7 +81,13 @@ impl Tray {
     fn update(&mut self, shared: &Shared) {
         let (said, off) = {
             let v = shared.view.lock().unwrap();
-            (ui::status(&v), v.phase == Phase::Off)
+            let said = match (v.android, v.phase) {
+                (false, Phase::Off) => "Off",
+                (true, Phase::Off) => "Android on",
+                (false, _) => "iPhone on",
+                (true, _) => "Android and iPhone on",
+            };
+            (said, said == "Off")
         };
         if said != self.said {
             self.said = said;
@@ -97,8 +104,8 @@ fn main() {
         Some("--install") => sys::install().map(drop),
         Some("--uninstall") => uninstall(),
         _ if !installed => setup::run().map_err(Into::into),
-        Some("--tray") => app(vec![], false),
-        _ => app(args.iter().filter_map(|a| std::path::absolute(a).ok()).collect(), true),
+        Some("--tray") => app(vec![], false, args.get(1).is_some_and(|a| a == "--android")),
+        _ => app(args.iter().filter_map(|a| std::path::absolute(a).ok()).collect(), true, false),
     };
     if let Err(e) = result {
         rfd::MessageDialog::new().set_title("RustDrop").set_description(e.to_string()).show();
@@ -115,7 +122,7 @@ fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Lives in the tray. The window and its graphics driver are loaded only while it is open.
-fn app(files: Vec<PathBuf>, show: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn app(files: Vec<PathBuf>, show: bool, android: bool) -> Result<(), Box<dyn std::error::Error>> {
     if show && sys::hand_over(&files) {
         return Ok(());
     }
@@ -132,6 +139,9 @@ fn app(files: Vec<PathBuf>, show: bool) -> Result<(), Box<dyn std::error::Error>
     if !files.is_empty() {
         let _ = tx.send(Msg::Add(files));
     }
+    if android {
+        let _ = tx.send(Msg::Android(true));
+    }
     let shared =
         Arc::new(Shared { show: show.into(), thread: unsafe { GetCurrentThreadId() }, ..Default::default() });
     let tray = Rc::new(RefCell::new(Tray::new(tx.clone(), shared.clone())?));
@@ -142,13 +152,22 @@ fn app(files: Vec<PathBuf>, show: bool) -> Result<(), Box<dyn std::error::Error>
         if shared.show.swap(false, Relaxed) {
             ui::open(ui::App { tx: tx.clone(), shared: shared.clone(), tray: tray.clone() })?;
             shared.close.store(false, Relaxed);
-            let idle = {
+            let (idle, android) = {
                 let v = shared.view.lock().unwrap();
-                v.phase == Phase::Off && v.files.is_empty()
+                let busy = v.job.is_some() || v.incoming.is_some() || !v.asks.is_empty() || !v.files.is_empty();
+                (v.phase == Phase::Off && !busy, v.android)
             };
             if idle && !shared.show.load(Relaxed) && !shared.exit.load(Relaxed) {
                 // The graphics driver stays loaded until a process ends, so a fresh one does the waiting.
-                std::process::Command::new(std::env::current_exe()?).arg("--tray").spawn()?;
+                let _ = tx.send(Msg::Quit); // says goodbye to the phones first
+                for _ in 0..300 {
+                    if shared.exit.load(Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let mut next = std::process::Command::new(std::env::current_exe()?);
+                next.arg("--tray").args(android.then_some("--android")).spawn()?;
                 return Ok(());
             }
             continue;
@@ -171,6 +190,7 @@ fn work(tx: Sender<Msg>, rx: Receiver<Msg>, shared: Arc<Shared>) {
     sys::watch_radio(tx.clone());
     let mut core = Core::new(Instant::now());
     let mut engine: Option<sys::Engine> = None;
+    let mut quick: Option<quick::Quick> = None;
     let mut run = 0u32;
     let current = Arc::new(Mutex::new(run));
     loop {
@@ -185,12 +205,7 @@ fn work(tx: Sender<Msg>, rx: Receiver<Msg>, shared: Arc<Shared>) {
             Err(RecvTimeoutError::Timeout) => Msg::Tick(sys::online()),
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        // Files from "Send to" are a request to send now, so AirDrop starts with them.
-        let start = matches!(&msg, Msg::Add(f) if !f.is_empty()) && core.view.phase == Phase::Off;
-        let mut actions = core.handle(msg, Instant::now());
-        if start && !core.view.files.is_empty() {
-            actions.extend(core.handle(Msg::On(sys::wifi()), Instant::now()));
-        }
+        let actions = core.handle(msg, Instant::now());
         for action in actions {
             let result = match action {
                 Action::Radio(c) => sys::radio(&c),
@@ -206,6 +221,23 @@ fn work(tx: Sender<Msg>, rx: Receiver<Msg>, shared: Arc<Shared>) {
                         }
                     });
                     started.map(|e| engine = Some(e))
+                }
+                Action::Quick(c) => {
+                    quick.iter().for_each(|q| q.command(&c));
+                    Ok(())
+                }
+                Action::StartQuick => {
+                    let tx = Mutex::new(tx.clone());
+                    let emit = Arc::new(move |e| drop(tx.lock().unwrap().send(Msg::Engine(e))));
+                    match quick::Quick::start(sys::downloads(), emit) {
+                        Ok(q) => quick = Some(q),
+                        Err(e) => core.quick_failed(&e.to_string()),
+                    }
+                    Ok(())
+                }
+                Action::StopQuick => {
+                    quick.take().into_iter().for_each(quick::Quick::stop);
+                    Ok(())
                 }
                 Action::StopEngine => {
                     *current.lock().unwrap() = 0;

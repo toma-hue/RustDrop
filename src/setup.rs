@@ -5,18 +5,24 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Stroke, Ui, V
 use std::sync::mpsc::{channel, Receiver};
 
 const PAGES: [(&str, &str); 6] = [
-    ("Welcome to RustDrop", "AirDrop for your PC.\nSend photos and files to an iPhone, and get them back."),
-    ("Send from anywhere", "Right-click a file, then choose Send to and RustDrop.\nClick your iPhone when it appears."),
+    ("Welcome to RustDrop", "Share with iPhone and Android.\nSend photos and files from your PC, and get them back."),
+    (
+        "Send from anywhere",
+        "Right-click a file, then choose Send to and RustDrop.\nAndroid phones show up by themselves.\nFor an iPhone, turn on its switch first.",
+    ),
     (
         "Receive with a yes",
-        "Click the icon by the clock and turn RustDrop on.\nOn your iPhone, tap Share, AirDrop, RustDrop.\nNothing is saved until you accept.",
+        "Click the icon by the clock and turn on your phone's switch.\nOn the phone, tap Share, Quick Share or AirDrop, RustDrop.\nNothing is saved until you accept.",
     ),
     (
-        "One card, two jobs",
-        "AirDrop uses your Wi-Fi card. RustDrop tries to keep you online,\nwith a short pause when it turns on or off. If your network\ncan't share the card, internet pauses for that transfer only.",
+        "Two ways to share",
+        "Android uses the Wi-Fi you're already on. Internet stays on.\nAirDrop needs the Wi-Fi card for itself, so internet can\npause while you share with an iPhone.",
     ),
     ("Ready to install", ""),
-    ("You're all set", "Find RustDrop by the clock.\nOn your iPhone, set AirDrop to Everyone for 10 Minutes."),
+    (
+        "You're all set",
+        "Find RustDrop by the clock. If Windows asks about networks,\nallow both kinds, or Android phones can't send to this PC.",
+    ),
 ];
 const INSTALL: usize = 4;
 const DONE: usize = 5;
@@ -83,7 +89,7 @@ fn picture(ui: &Ui, page: usize, area: Rect, icon: &egui::TextureHandle) {
             }
         }
         3 => {
-            for (x, s, color) in [(-95.0, "Wi-Fi", GREEN), (95.0, "AirDrop", BLUE)] {
+            for (x, s, color) in [(-95.0, "Android", GREEN), (95.0, "iPhone", BLUE)] {
                 let at = c + vec2(x, -10.0);
                 rings(ui, at, 62.0, color);
                 p.circle_filled(at, 9.0, color);
@@ -124,7 +130,7 @@ impl Setup {
             } else if sys::nekodrop_ready() {
                 line(ui, "nekodrop is installed. RustDrop goes in your own Programs folder.", plain(15.0), l.dim);
             } else {
-                line(ui, "RustDrop needs nekodrop, the free driver that speaks AirDrop.", plain(15.0), l.dim);
+                line(ui, "Android works right away. For iPhone, also get nekodrop, a free driver.", plain(15.0), l.dim);
                 ui.add_space(6.0);
                 if button(ui, "Get nekodrop", vec2(140.0, 34.0), false) {
                     sys::open("https://github.com/zheznanohana/nekodrop/releases".as_ref());

@@ -1,4 +1,4 @@
-use crate::core::{summary, target, Msg, Phase, View};
+use crate::core::{android, summary, target, Msg, Phase, View};
 use crate::look::*;
 use crate::{sys, Shared, Tray};
 use eframe::egui::{self, vec2, Align, Layout, Sense, TextFormat, Ui, ViewportCommand as Cmd};
@@ -16,7 +16,7 @@ pub struct App {
 
 pub fn open(app: App) -> eframe::Result {
     let shared = app.shared.clone();
-    let result = crate::look::open("RustDrop", vec2(360.0, 520.0), true, move |ctx| {
+    let result = crate::look::open("RustDrop", vec2(360.0, 600.0), true, move |ctx| {
         *app.shared.window.lock().unwrap() = Some(ctx.clone());
         app
     });
@@ -32,15 +32,30 @@ fn size(bytes: u64) -> String {
     }
 }
 
-pub fn status(v: &View) -> &'static str {
+fn status(v: &View) -> &'static str {
     match v.phase {
-        Phase::Off => "Off",
-        Phase::Starting => "Turning on. Internet pauses for a few seconds",
+        Phase::Off => "AirDrop. Pauses internet briefly",
+        Phase::Starting => "Turning on. Internet is paused",
         Phase::Joining => "Reconnecting Wi-Fi",
         Phase::On if v.shared => "On. Wi-Fi stays connected",
         Phase::On => "On. Wi-Fi returns after this transfer",
         Phase::Stopping => "Turning off",
     }
+}
+
+fn switch_row(ui: &mut Ui, name: &str, about: &str, on: bool, enabled: bool) -> bool {
+    let l = look(ui);
+    let size = vec2(ui.available_width(), 38.0);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        let clicked = toggle(ui, name, on, enabled);
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            line(ui, name, bold(14.0), l.text);
+            line(ui, about, plain(12.0), l.dim);
+        });
+        clicked
+    })
+    .inner
 }
 
 impl App {
@@ -65,13 +80,21 @@ impl App {
                 if close(ui) {
                     ui.ctx().send_viewport_cmd(Cmd::Close);
                 }
-                let on = !matches!(v.phase, Phase::Off | Phase::Stopping);
-                if toggle(ui, on, v.phase != Phase::Stopping) {
-                    self.say(if on { Msg::Off } else { Msg::On(sys::wifi()) });
-                }
             });
         });
-        line(ui, status(v), plain(13.0), l.dim);
+        ui.add_space(4.0);
+        let on = !matches!(v.phase, Phase::Off | Phase::Stopping);
+        card(ui, |ui| {
+            let about = if v.android { "On. Internet stays on" } else { "Quick Share. Internet stays on" };
+            if switch_row(ui, "Android", about, v.android, true) {
+                self.say(Msg::Android(!v.android));
+            }
+            let rect = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover()).0;
+            ui.painter().rect_filled(rect, 0.0, l.line);
+            if switch_row(ui, "iPhone", status(v), on, v.phase != Phase::Stopping) {
+                self.say(if on { Msg::Off } else { Msg::On(sys::wifi()) });
+            }
+        });
         if !v.note.is_empty() {
             ui.label(egui::RichText::new(&v.note).font(plain(13.0)).color(l.text));
         }
@@ -82,7 +105,7 @@ impl App {
         ui.add_space((ui.available_height() - 250.0).max(0.0) / 2.0);
         card(ui, |ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
-            avatar(ui, rect.center(), 32.0, &a.sender);
+            avatar(ui, rect.center(), 32.0, &a.sender, android(&a.id));
             ui.vertical_centered(|ui| {
                 line(ui, &a.sender, bold(17.0), l.text);
                 let what = match a.files.as_slice() {
@@ -91,6 +114,9 @@ impl App {
                 };
                 line(ui, &format!("would like to share {what}"), plain(14.0), l.dim);
                 line(ui, &size(a.total), plain(13.0), l.dim);
+                if !a.code.is_empty() {
+                    line(ui, &format!("Code {}. Check it on the phone", a.code), plain(13.0), l.dim);
+                }
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -111,21 +137,28 @@ impl App {
         let (center, reach) = (area.center(), area.height().min(area.width()) / 2.0 - 4.0);
         rings(ui, center, reach, l.line);
         if v.peers.is_empty() {
-            let text = match v.phase {
-                Phase::Off => "Turn on to send and receive",
-                Phase::On => "Looking for devices nearby",
+            let airdrop = v.phase != Phase::Off;
+            let looking = v.phase == Phase::On || v.android && !v.files.is_empty();
+            let text = match (v.android || airdrop, looking) {
+                (false, _) => "Turn on what your phone uses",
+                (_, true) => "Looking for devices nearby",
+                (_, false) if v.android => "Ready to receive",
                 _ => "",
             };
-            if matches!(v.phase, Phase::On | Phase::Starting | Phase::Joining) {
+            let hint = match (v.android, v.phase == Phase::On) {
+                (true, true) => "On the phone, let everyone find it",
+                (true, false) if looking => "On the phone, set Quick Share to Everyone",
+                (true, false) => "To send, choose a file first",
+                (false, true) => "On the iPhone, set AirDrop to Everyone for 10 Minutes",
+                _ => "",
+            };
+            if looking || matches!(v.phase, Phase::Starting | Phase::Joining) {
                 wave(ui, center, reach);
             }
             let painter = ui.painter();
-            painter.circle_filled(center, 8.0, if v.phase == Phase::On { BLUE } else { l.knob });
+            painter.circle_filled(center, 8.0, if v.android || v.phase == Phase::On { BLUE } else { l.knob });
             painter.text(center + vec2(0.0, 28.0), egui::Align2::CENTER_CENTER, text, bold(14.0), l.text);
-            if v.phase == Phase::On {
-                let hint = "Set AirDrop on your iPhone to Everyone for 10 Minutes";
-                painter.text(center + vec2(0.0, 50.0), egui::Align2::CENTER_CENTER, hint, plain(12.0), l.dim);
-            }
+            painter.text(center + vec2(0.0, 50.0), egui::Align2::CENTER_CENTER, hint, plain(12.0), l.dim);
             return;
         }
         let rows = v.peers.len().div_ceil(3) as f32;
@@ -148,7 +181,7 @@ impl App {
         let (rect, r) = ui.allocate_exact_size(vec2(104.0, 106.0), Sense::click());
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Send to {name}")));
         let at = rect.center_top() + vec2(0.0, 42.0);
-        avatar(ui, at, if r.hovered() || r.has_focus() { 34.0 } else { 32.0 }, name);
+        avatar(ui, at, if r.hovered() || r.has_focus() { 34.0 } else { 32.0 }, name, android(id));
         if let Some(j) = v.job.as_ref().filter(|j| j.to == name) {
             if j.state == "asking" {
                 wave(ui, at, 40.0);
@@ -168,7 +201,7 @@ impl App {
 
     fn footer(&self, ui: &mut Ui, v: &View) {
         let l = look(ui);
-        if let Some((done, total)) = v.incoming {
+        if let Some((_, done, total)) = v.incoming {
             return card(ui, |ui| {
                 line(ui, "Receiving", bold(14.0), l.text);
                 ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).desired_height(6.0).fill(BLUE));
@@ -193,7 +226,8 @@ impl App {
         };
         if let Some(j) = &v.job {
             let below = match j.state.as_str() {
-                "asking" => format!("Waiting for {}", j.to),
+                "asking" if j.code.is_empty() => format!("Waiting for {}", j.to),
+                "asking" => format!("Waiting. Code {}", j.code),
                 _ => format!("{} of {}", size(j.done), size(j.total)),
             };
             return row(ui, &summary(&v.files), &below, &mut |ui| {
@@ -251,7 +285,7 @@ impl eframe::App for App {
         }
         let v = self.shared.view.lock().unwrap().clone();
         egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(18.0)).show(ui, |ui| {
-            draggable(ui, 64.0);
+            draggable(ui, 48.0);
             self.header(ui, &v);
             if !v.asks.is_empty() {
                 return self.ask(ui, &v);

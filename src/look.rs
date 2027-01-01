@@ -139,9 +139,9 @@ pub fn close(ui: &mut Ui) -> bool {
     r.clicked()
 }
 
-pub fn toggle(ui: &mut Ui, on: bool, enabled: bool) -> bool {
+pub fn toggle(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> bool {
     let (rect, r) = ui.allocate_exact_size(vec2(48.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, "AirDrop"));
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
     switch(ui, rect, ui.ctx().animate_bool(r.id, on), enabled);
     focus(ui, &r, 14.0);
     r.clicked()
@@ -197,12 +197,12 @@ pub fn wave(ui: &Ui, center: Pos2, size: f32) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
 }
 
-pub fn avatar(ui: &Ui, center: Pos2, radius: f32, name: &str) {
+pub fn avatar(ui: &Ui, center: Pos2, radius: f32, name: &str, android: bool) {
     ui.painter().circle_filled(center, radius, Color32::from_rgb(142, 142, 147));
     let small = name.to_lowercase();
-    let device = if small.contains("iphone") {
+    let device = if small.contains("iphone") || android && !small.contains("tab") {
         Some(vec2(0.62, 1.1))
-    } else if small.contains("ipad") {
+    } else if small.contains("ipad") || android {
         Some(vec2(0.86, 1.1))
     } else {
         None
@@ -210,6 +210,10 @@ pub fn avatar(ui: &Ui, center: Pos2, radius: f32, name: &str) {
     if let Some(shape) = device {
         let body = egui::Rect::from_center_size(center, shape * radius);
         ui.painter().rect_stroke(body, radius * 0.16, Stroke::new(2.5, Color32::WHITE), StrokeKind::Inside);
+        if android {
+            ui.painter().circle_filled(body.center_top() + vec2(0.0, 7.0), 1.8, Color32::WHITE);
+            return;
+        }
         let bar = center + vec2(0.0, body.height() / 2.0 - 6.5);
         ui.painter().line_segment([bar - vec2(4.0, 0.0), bar + vec2(4.0, 0.0)], Stroke::new(1.5, Color32::WHITE));
         return;

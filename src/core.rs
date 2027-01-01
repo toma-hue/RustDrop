@@ -31,12 +31,15 @@ pub enum Wifi {
 pub enum Msg {
     On(Wifi),
     Off,
+    /// Quick Share on or off.
+    Android(bool),
     Add(Vec<PathBuf>),
     Clear,
     Send(String),
     Answer(bool),
     Cancel,
     Quit,
+    /// From either engine: ids that start with "q:" are Quick Share's.
     Engine(Value),
     EngineDied,
     Radio(Value),
@@ -48,6 +51,9 @@ pub enum Msg {
 pub enum Action {
     Radio(Value),
     Engine(Value),
+    Quick(Value),
+    StartQuick,
+    StopQuick,
     StartEngine,
     StopEngine,
     Show,
@@ -62,6 +68,8 @@ pub struct Job {
     pub id: String,
     pub to: String,
     pub state: String,
+    /// Four digits that both screens show. Only Quick Share has them.
+    pub code: String,
     pub done: u64,
     pub total: u64,
 }
@@ -71,12 +79,15 @@ pub struct Ask {
     pub id: String,
     pub sender: String,
     pub files: Vec<String>,
+    pub code: String,
     pub total: u64,
 }
 
 /// What the window shows.
 #[derive(Clone, Default)]
 pub struct View {
+    /// Quick Share is on. It uses the network this PC is already on.
+    pub android: bool,
     pub phase: Phase,
     /// Internet stays up during transfers.
     pub shared: bool,
@@ -85,7 +96,7 @@ pub struct View {
     pub files: Vec<PathBuf>,
     pub job: Option<Job>,
     pub asks: Vec<Ask>,
-    pub incoming: Option<(u64, u64)>,
+    pub incoming: Option<(String, u64, u64)>,
     pub received: Vec<PathBuf>,
 }
 
@@ -101,7 +112,16 @@ pub struct Core {
     lost_at: Option<Instant>,
     error_cleared: bool,
     sent: u32,
+    beacon: bool,
     quitting: bool,
+}
+
+pub fn android(id: &str) -> bool {
+    id.starts_with("q:")
+}
+
+fn order(id: &str, command: Value) -> Action {
+    if android(id) { Action::Quick(command) } else { Action::Engine(command) }
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -142,6 +162,7 @@ impl Core {
             lost_at: None,
             error_cleared: false,
             sent: 0,
+            beacon: false,
             quitting: false,
         }
     }
@@ -151,6 +172,7 @@ impl Core {
             Msg::On(wifi) if self.view.phase == Phase::Off => self.on(wifi, now),
             Msg::On(_) => {}
             Msg::Off => self.off("", now),
+            Msg::Android(on) => self.quick(on),
             Msg::Add(paths) => {
                 let (files, other): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_file());
                 if !other.is_empty() {
@@ -161,6 +183,10 @@ impl Core {
                         self.view.files.push(f);
                     }
                 }
+                // Quick Share costs nothing, so phones are looked for right away. AirDrop waits for its switch.
+                if !self.view.files.is_empty() {
+                    self.quick(true);
+                }
                 self.out.push(Action::Show);
             }
             Msg::Clear => self.view.files.clear(),
@@ -168,21 +194,22 @@ impl Core {
             Msg::Answer(accept) => {
                 if !self.view.asks.is_empty() {
                     let ask = self.view.asks.remove(0);
-                    self.out.push(Action::Engine(json!({"do": "answer", "id": ask.id, "accept": accept})));
+                    self.out.push(order(&ask.id, json!({"do": "answer", "id": ask.id, "accept": accept})));
                     if accept {
-                        self.view.incoming = Some((0, ask.total));
-                    } else {
+                        self.view.incoming = Some((ask.id, 0, ask.total));
+                    } else if !android(&ask.id) {
                         self.finished(false, now);
                     }
                 }
             }
             Msg::Cancel => {
                 if let Some(j) = &self.view.job {
-                    self.out.push(Action::Engine(json!({"do": "cancel", "id": j.id})));
+                    self.out.push(order(&j.id, json!({"do": "cancel", "id": j.id})));
                 }
             }
             Msg::Quit => {
                 self.quitting = true;
+                self.quick(false);
                 self.off("", now);
                 if self.view.phase == Phase::Off {
                     self.out.push(Action::Exit);
@@ -194,11 +221,53 @@ impl Core {
             Msg::Tick(online) => self.online = online,
         }
         self.step(now);
+        let beacon = self.view.android && !self.view.files.is_empty();
+        if beacon != self.beacon {
+            self.beacon = beacon;
+            if self.view.android {
+                self.out.push(Action::Quick(json!({"do": "look", "on": beacon})));
+            }
+        }
         std::mem::take(&mut self.out)
     }
 
+    /// Something is going on over AirDrop.
     fn busy(&self) -> bool {
-        self.view.job.is_some() || self.view.incoming.is_some() || !self.view.asks.is_empty()
+        let v = &self.view;
+        v.job.as_ref().is_some_and(|j| !android(&j.id))
+            || v.incoming.as_ref().is_some_and(|i| !android(&i.0))
+            || v.asks.iter().any(|a| !android(&a.id))
+    }
+
+    /// Drops everything that belongs to one of the two engines.
+    fn forget(&mut self, which: bool) {
+        let v = &mut self.view;
+        for ask in v.asks.extract_if(.., |a| android(&a.id) == which) {
+            self.out.push(order(&ask.id, json!({"do": "answer", "id": ask.id, "accept": false})));
+        }
+        v.peers.retain(|(id, _)| android(id) != which);
+        v.job.take_if(|j| android(&j.id) == which);
+        v.incoming.take_if(|i| android(&i.0) == which);
+    }
+
+    fn quick(&mut self, on: bool) {
+        if on == self.view.android {
+            return;
+        }
+        self.view.note.clear();
+        if !on {
+            self.forget(true);
+            self.beacon = false;
+        }
+        self.view.android = on;
+        self.out.push(if on { Action::StartQuick } else { Action::StopQuick });
+    }
+
+    /// Quick Share could not start.
+    pub fn quick_failed(&mut self, why: &str) {
+        self.forget(true);
+        (self.view.android, self.beacon) = (false, false);
+        self.view.note = format!("Android sharing didn't start: {why}");
     }
 
     fn radio(&mut self, command: Value) {
@@ -250,12 +319,7 @@ impl Core {
         if !why.is_empty() {
             self.view.note = why.into();
         }
-        for ask in std::mem::take(&mut self.view.asks) {
-            self.out.push(Action::Engine(json!({"do": "answer", "id": ask.id, "accept": false})));
-        }
-        self.view.peers.clear();
-        self.view.job = None;
-        self.view.incoming = None;
+        self.forget(false);
         self.view.phase = Phase::Stopping;
         self.deadline = now + START;
         self.out.push(Action::StopEngine);
@@ -350,11 +414,11 @@ impl Core {
             return;
         }
         self.sent += 1;
-        let id = format!("s{}", self.sent);
+        let id = format!("{}s{}", if android(&peer) { "q:" } else { "" }, self.sent);
         self.view.note.clear();
         self.view.job =
-            Some(Job { id: id.clone(), to: name.clone(), state: "asking".into(), done: 0, total: 0 });
-        self.out.push(Action::Engine(json!({"do": "send", "id": id, "peer": peer, "files": self.view.files})));
+            Some(Job { id: id.clone(), to: name.clone(), state: "asking".into(), code: String::new(), done: 0, total: 0 });
+        self.out.push(order(&id, json!({"do": "send", "id": id, "peer": peer, "files": self.view.files})));
     }
 
     /// Internet comes back right after a transfer, unless it never left.
@@ -370,10 +434,11 @@ impl Core {
     }
 
     fn engine(&mut self, e: Value, now: Instant) {
-        if self.view.phase == Phase::Off || self.view.phase == Phase::Stopping {
-            return;
-        }
         let id = text(&e, "id");
+        let quick = android(&id);
+        if if quick { !self.view.android } else { matches!(self.view.phase, Phase::Off | Phase::Stopping) } {
+            return; // late news from an engine that is off
+        }
         match e["event"].as_str().unwrap_or_default() {
             "peer" => {
                 self.view.peers.retain(|(i, _)| *i != id);
@@ -385,16 +450,17 @@ impl Core {
                     id,
                     sender: text(&e, "sender"),
                     files: e["files"].as_array().into_iter().flatten().map(|f| text(f, "name")).collect(),
+                    code: text(&e, "code"),
                     total: e["total"].as_u64().unwrap_or(0),
                 });
                 self.out.push(Action::Show);
             }
             "answered" if e["how"] != "accepted" => self.view.asks.retain(|a| a.id != id),
             "incoming" => {
-                self.view.incoming = Some((e["done"].as_u64().unwrap_or(0), e["total"].as_u64().unwrap_or(0)))
+                self.view.incoming = Some((id, e["done"].as_u64().unwrap_or(0), e["total"].as_u64().unwrap_or(0)))
             }
             "stored" => {
-                self.view.incoming = None;
+                self.view.incoming.take_if(|i| android(&i.0) == quick);
                 let folder = text(&e, "folder");
                 let folder = Path::new(folder.strip_prefix(r"\\?\").unwrap_or(&folder));
                 let names = e["names"].as_array().into_iter().flatten().filter_map(Value::as_str);
@@ -407,18 +473,26 @@ impl Core {
                     body: summary(&files),
                     open: target(&files),
                 });
-                self.finished(true, now);
+                if !quick {
+                    self.finished(true, now);
+                }
+            }
+            "quiet" => {
+                self.view.note = "Bluetooth is off. Turn it on so Android phones can show up.".into();
             }
             "lost" => {
-                self.view.incoming = None;
+                self.view.incoming.take_if(|i| android(&i.0) == quick);
                 self.view.note = "The transfer was interrupted. Try again.".into();
-                self.finished(false, now);
+                if !quick {
+                    self.finished(false, now);
+                }
             }
             "send" => {
                 let Some(job) = self.view.job.as_mut().filter(|j| j.id == id) else { return };
                 job.state = text(&e, "state");
                 job.done = e["done"].as_u64().unwrap_or(job.done);
                 job.total = e["total"].as_u64().unwrap_or(job.total);
+                job.code = e["code"].as_str().unwrap_or(&job.code).into();
                 let to = job.to.clone();
                 let note = match job.state.as_str() {
                     "sent" => format!("Sent to {to}"),
@@ -438,7 +512,9 @@ impl Core {
                         open: target(&files),
                     });
                 }
-                self.finished(ok, now);
+                if !quick {
+                    self.finished(ok, now);
+                }
             }
             _ => {}
         }
@@ -626,6 +702,48 @@ mod tests {
         let file = PathBuf::from(r"C:\d\a.jpg");
         assert!(out.contains(&Action::Mark(vec![file.clone()])));
         assert!(out.contains(&Action::Notify { title: "Received".into(), body: "a.jpg".into(), open: file }));
+    }
+
+    #[test]
+    fn android_never_touches_the_wifi_card() {
+        let mut s = Sim::new();
+        let mut all = s.go(Msg::Add(vec![file!().into()]));
+        assert!(all.contains(&Action::StartQuick) && all.contains(&Action::Quick(json!({"do": "look", "on": true}))));
+        all.extend(s.go(Msg::Engine(json!({"event": "peer", "id": "q:a", "name": "Galaxy"}))));
+        all.extend(s.go(Msg::Send("q:a".into())));
+        assert!(all.iter().any(|a| matches!(a, Action::Quick(v) if v["do"] == "send" && v["id"] == "q:s1")));
+        all.extend(s.go(Msg::Engine(json!({"event": "send", "id": "q:s1", "state": "asking", "code": "0042"}))));
+        assert_eq!(s.core.view.job.as_ref().unwrap().code, "0042");
+        let out = s.go(Msg::Engine(json!({"event": "send", "id": "q:s1", "state": "sent"})));
+        assert!(out.contains(&Action::Quick(json!({"do": "look", "on": false}))), "the signal stops with the files");
+        assert!(out.iter().any(|a| matches!(a, Action::Notify { .. })));
+        all.extend(out);
+        all.extend(s.go(Msg::Android(false)));
+        assert!(all.iter().all(|a| !matches!(a, Action::Radio(_) | Action::Engine(_) | Action::StartEngine)), "{all:?}");
+    }
+
+    #[test]
+    fn each_engine_ends_without_the_other() {
+        let mut s = Sim::cut();
+        s.go(Msg::Android(true));
+        for id in ["p", "q:p"] {
+            s.go(Msg::Engine(json!({"event": "peer", "id": id, "name": id})));
+            s.go(Msg::Engine(json!({"event": "asked", "id": id, "sender": id, "files": [], "total": 1})));
+        }
+        s.go(Msg::Android(false));
+        let left = |s: &Sim| (s.core.view.peers.clone(), s.core.view.asks.len());
+        assert_eq!(left(&s), (vec![("p".into(), "p".into())], 1));
+        s.go(Msg::Android(true));
+        s.go(Msg::Engine(json!({"event": "asked", "id": "q:2", "sender": "x", "files": [], "total": 1})));
+        s.go(Msg::Off);
+        assert_eq!(s.core.view.asks[0].id, "q:2");
+        // An Android transfer must not end the AirDrop session that an iPhone is waiting for.
+        let mut s = Sim::cut();
+        s.go(Msg::Android(true));
+        let out = s.go(Msg::Engine(json!({"event": "stored", "id": "q:1", "folder": "C:/d", "names": ["a.jpg"]})));
+        assert!(!mode(&out, "off"));
+        s.go(Msg::Android(false));
+        assert!(s.go(Msg::Engine(json!({"event": "stored", "id": "q:1", "names": ["a.jpg"]}))).is_empty(), "late");
     }
 
     #[test]

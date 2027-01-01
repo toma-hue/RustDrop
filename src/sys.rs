@@ -309,6 +309,21 @@ pub fn mark(file: &Path) -> io::Result<()> {
     std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
 }
 
+/// What Windows calls this type of file, so a phone puts photos with its photos.
+pub fn mime(file: &Path) -> String {
+    let ext = HSTRING::from(format!(".{}", file.extension().unwrap_or_default().to_string_lossy()));
+    let mut text = [0u16; 128];
+    let mut len = text.len() as u32;
+    let found = unsafe {
+        AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_CONTENTTYPE, &ext, None, Some(PWSTR(text.as_mut_ptr())), &mut len)
+    };
+    if found.is_ok() && len > 1 {
+        String::from_utf16_lossy(&text[..len as usize - 1])
+    } else {
+        "application/octet-stream".into()
+    }
+}
+
 /// A file, a folder, a program or a web page, as a double-click would.
 pub fn open(what: &Path) {
     unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(what), None, None, SW_SHOWNORMAL) };
