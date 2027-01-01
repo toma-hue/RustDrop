@@ -1,72 +1,27 @@
-use crate::core::{Msg, Phase, View};
-use crate::{sys, Shared};
-use eframe::egui::{self, vec2, Align, Color32, Layout, RichText, Sense, ViewportCommand as Cmd};
+use crate::core::{summary, target, Msg, Phase, View};
+use crate::look::*;
+use crate::{sys, Shared, Tray};
+use eframe::egui::{self, vec2, Align, Layout, Sense, TextFormat, Ui, ViewportCommand as Cmd};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
-const RUST: Color32 = Color32::from_rgb(206, 66, 43);
-const SIZE: egui::Vec2 = vec2(360.0, 500.0);
-
-struct App {
-    tx: Sender<Msg>,
-    shared: Arc<Shared>,
-    tray: TrayIcon,
-    /// Where the tray icon was clicked, in physical pixels.
-    clicked: Arc<Mutex<Option<(f64, f64)>>>,
-    visible: bool,
-    lit: bool,
+pub struct App {
+    pub tx: Sender<Msg>,
+    pub shared: Arc<Shared>,
+    pub tray: Rc<RefCell<Tray>>,
 }
 
-pub fn run(tx: Sender<Msg>, rx: Receiver<Msg>, shared: Arc<Shared>) -> eframe::Result {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/on.png")).expect("bundled icon");
-    let viewport = egui::ViewportBuilder::default()
-        .with_inner_size(SIZE)
-        .with_resizable(false)
-        .with_maximize_button(false)
-        .with_icon(icon);
-    let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    eframe::run_native(
-        "RustDrop",
-        options,
-        Box::new(move |cc| {
-            let ctx = cc.egui_ctx.clone();
-            ctx.all_styles_mut(|s| {
-                for (style, font) in &mut s.text_styles {
-                    font.size = if *style == egui::TextStyle::Small { 12.0 } else { 15.0 };
-                }
-                s.spacing.item_spacing = vec2(8.0, 8.0);
-            });
-            let (worker_tx, worker_shared, worker_ctx) = (tx.clone(), shared.clone(), ctx.clone());
-            std::thread::spawn(move || crate::work(worker_tx, rx, worker_shared, || worker_ctx.request_repaint()));
-
-            let quit = MenuItem::new("Ieșire", true, None);
-            let menu = Menu::new();
-            menu.append(&quit)?;
-            let tray = TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_menu_on_left_click(false)
-                .with_tooltip("RustDrop: oprit")
-                .with_icon(Icon::from_resource(2, None)?)
-                .build()?;
-            let clicked = Arc::new(Mutex::new(None));
-            let (on_click, click_ctx) = (clicked.clone(), ctx.clone());
-            TrayIconEvent::set_event_handler(Some(move |e| {
-                if let TrayIconEvent::Click {
-                    rect, button: MouseButton::Left, button_state: MouseButtonState::Up, ..
-                } = e
-                {
-                    *on_click.lock().unwrap() = Some((rect.position.x + f64::from(rect.size.width), rect.position.y));
-                    click_ctx.request_repaint();
-                }
-            }));
-            let quit_tx = tx.clone();
-            MenuEvent::set_event_handler(Some(Arc::new(move |_| drop(quit_tx.send(Msg::Quit)))));
-            Ok(Box::new(App { tx, shared, tray, clicked, visible: true, lit: false }))
-        }),
-    )
+pub fn open(app: App) -> eframe::Result {
+    let shared = app.shared.clone();
+    let result = crate::look::open("RustDrop", vec2(360.0, 520.0), true, move |ctx| {
+        *app.shared.window.lock().unwrap() = Some(ctx.clone());
+        app
+    });
+    *shared.window.lock().unwrap() = None;
+    result
 }
 
 fn size(bytes: u64) -> String {
@@ -77,49 +32,15 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn count(n: usize) -> String {
-    match n {
-        1 => "1 fișier".into(),
-        2..20 => format!("{n} fișiere"),
-        _ => format!("{n} de fișiere"),
-    }
-}
-
-fn toggle(ui: &mut egui::Ui, on: bool, enabled: bool) -> bool {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, response) = ui.allocate_exact_size(vec2(64.0, 34.0), sense);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, "RustDrop"));
-    let t = ui.ctx().animate_bool(response.id, on);
-    let track = if on { RUST } else { ui.visuals().widgets.inactive.bg_fill };
-    ui.painter().rect_filled(rect, 17.0, if enabled { track } else { track.gamma_multiply(0.5) });
-    let x = egui::lerp(rect.left() + 17.0..=rect.right() - 17.0, t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 13.0, Color32::WHITE);
-    if response.has_focus() {
-        ui.painter().rect_stroke(rect.expand(3.0), 20.0, (2.0, RUST), egui::StrokeKind::Outside);
-    }
-    response.clicked()
-}
-
-fn status(v: &View) -> &'static str {
+pub fn status(v: &View) -> &'static str {
     match v.phase {
-        Phase::Off => "Oprit",
-        Phase::Starting => "Pornește… internetul se întrerupe câteva secunde",
-        Phase::Joining => "Reconectez Wi-Fi-ul…",
-        Phase::On if v.shared => "Pornit, internetul rămâne",
-        Phase::On => "Pornit, fără internet până la final",
-        Phase::Stopping => "Se oprește… revine Wi-Fi-ul",
+        Phase::Off => "Off",
+        Phase::Starting => "Turning on. Internet pauses for a few seconds",
+        Phase::Joining => "Reconnecting Wi-Fi",
+        Phase::On if v.shared => "On. Wi-Fi stays connected",
+        Phase::On => "On. Wi-Fi returns after this transfer",
+        Phase::Stopping => "Turning off",
     }
-}
-
-fn wide(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, fill: Option<Color32>) -> bool {
-    ui.vertical_centered_justified(|ui| {
-        let mut b = egui::Button::new(text).min_size(vec2(0.0, 40.0)).corner_radius(8.0);
-        if let Some(c) = fill {
-            b = b.fill(c);
-        }
-        ui.add(b).clicked()
-    })
-    .inner
 }
 
 impl App {
@@ -130,162 +51,217 @@ impl App {
     fn pick(&self) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            if let Some(files) = rfd::FileDialog::new().set_title("Alege fișierele").pick_files() {
+            if let Some(files) = rfd::FileDialog::new().set_title("Choose files to send").pick_files() {
                 let _ = tx.send(Msg::Add(files));
             }
         });
     }
 
-    fn body(&self, ui: &mut egui::Ui, v: &View) {
+    fn header(&self, ui: &mut Ui, v: &View) {
+        let l = look(ui);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("RustDrop").size(24.0).strong());
+            line(ui, "RustDrop", bold(22.0), l.text);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if close(ui) {
+                    ui.ctx().send_viewport_cmd(Cmd::Close);
+                }
                 let on = !matches!(v.phase, Phase::Off | Phase::Stopping);
                 if toggle(ui, on, v.phase != Phase::Stopping) {
                     self.say(if on { Msg::Off } else { Msg::On(sys::wifi()) });
                 }
             });
         });
-        ui.label(status(v));
+        line(ui, status(v), plain(13.0), l.dim);
         if !v.note.is_empty() {
-            ui.label(&v.note);
+            ui.label(egui::RichText::new(&v.note).font(plain(13.0)).color(l.text));
         }
-        ui.add_space(8.0);
+    }
 
-        if let Some(a) = v.asks.first() {
-            ui.group(|ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("{} vrea să-ți trimită", a.sender)).strong());
-                ui.label(format!("{}, {}", count(a.files.len()), size(a.total)));
-                for f in a.files.iter().take(3) {
-                    ui.add(egui::Label::new(f).truncate());
-                }
-                if wide(ui, RichText::new("Acceptă").color(Color32::WHITE), Some(RUST)) {
-                    self.say(Msg::Answer(true));
-                }
-                if wide(ui, "Refuză", None) {
+    fn ask(&self, ui: &mut Ui, v: &View) {
+        let (l, a) = (look(ui), &v.asks[0]);
+        ui.add_space((ui.available_height() - 250.0).max(0.0) / 2.0);
+        card(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
+            avatar(ui, rect.center(), 32.0, &a.sender);
+            ui.vertical_centered(|ui| {
+                line(ui, &a.sender, bold(17.0), l.text);
+                let what = match a.files.as_slice() {
+                    [one] => one.clone(),
+                    all => format!("{} items", all.len()),
+                };
+                line(ui, &format!("would like to share {what}"), plain(14.0), l.dim);
+                line(ui, &size(a.total), plain(13.0), l.dim);
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let half = vec2((ui.available_width() - 8.0) / 2.0, 38.0);
+                if button(ui, "Decline", half, false) {
                     self.say(Msg::Answer(false));
                 }
-            });
-            return;
-        }
-        if let Some((done, total)) = v.incoming {
-            ui.label("Se primește…");
-            ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).text(size(done)).fill(RUST));
-        }
-        if let Some(j) = &v.job {
-            ui.label(match j.state.as_str() {
-                "asking" => format!("Aștept ca {} să accepte…", j.to),
-                _ => format!("Se trimite către {}…", j.to),
-            });
-            ui.add(egui::ProgressBar::new(j.done as f32 / j.total.max(1) as f32).text(size(j.done)).fill(RUST));
-            if wide(ui, "Anulează", None) {
-                self.say(Msg::Cancel);
-            }
-            return;
-        }
-        if !v.received.is_empty() {
-            for name in v.received.iter().take(3) {
-                ui.add(egui::Label::new(name).truncate());
-            }
-            if wide(ui, "Deschide Downloads", None) {
-                let _ = std::process::Command::new("explorer").arg(sys::downloads()).spawn();
-            }
-            ui.add_space(8.0);
-        }
-
-        if v.files.is_empty() {
-            if wide(ui, "Alege fișiere sau trage-le aici", None) {
-                self.pick();
-            }
-        } else {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(count(v.files.len())).strong());
-                if ui.button("Adaugă").clicked() {
-                    self.pick();
+                if button(ui, "Accept", half, true) {
+                    self.say(Msg::Answer(true));
                 }
-                if ui.button("Golește").clicked() {
+            });
+        });
+    }
+
+    fn people(&self, ui: &mut Ui, v: &View) {
+        let l = look(ui);
+        let area = ui.available_rect_before_wrap();
+        let (center, reach) = (area.center(), area.height().min(area.width()) / 2.0 - 4.0);
+        rings(ui, center, reach, l.line);
+        if v.peers.is_empty() {
+            let text = match v.phase {
+                Phase::Off => "Turn on to send and receive",
+                Phase::On => "Looking for devices nearby",
+                _ => "",
+            };
+            if matches!(v.phase, Phase::On | Phase::Starting | Phase::Joining) {
+                wave(ui, center, reach);
+            }
+            let painter = ui.painter();
+            painter.circle_filled(center, 8.0, if v.phase == Phase::On { BLUE } else { l.knob });
+            painter.text(center + vec2(0.0, 28.0), egui::Align2::CENTER_CENTER, text, bold(14.0), l.text);
+            if v.phase == Phase::On {
+                let hint = "Set AirDrop on your iPhone to Everyone for 10 Minutes";
+                painter.text(center + vec2(0.0, 50.0), egui::Align2::CENTER_CENTER, hint, plain(12.0), l.dim);
+            }
+            return;
+        }
+        let rows = v.peers.len().div_ceil(3) as f32;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.add_space((area.height() - rows * 112.0).max(0.0) / 2.0);
+            for row in v.peers.chunks(3) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space((ui.available_width() - row.len() as f32 * 104.0) / 2.0);
+                    for (id, name) in row {
+                        self.person(ui, v, id, name);
+                    }
+                });
+            }
+        });
+    }
+
+    fn person(&self, ui: &mut Ui, v: &View, id: &str, name: &str) {
+        let l = look(ui);
+        let (rect, r) = ui.allocate_exact_size(vec2(104.0, 106.0), Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Send to {name}")));
+        let at = rect.center_top() + vec2(0.0, 42.0);
+        avatar(ui, at, if r.hovered() || r.has_focus() { 34.0 } else { 32.0 }, name);
+        if let Some(j) = v.job.as_ref().filter(|j| j.to == name) {
+            if j.state == "asking" {
+                wave(ui, at, 40.0);
+            } else {
+                arc(ui, at, 38.0, j.done as f32 / j.total.max(1) as f32);
+            }
+        }
+        let format = TextFormat::simple(plain(13.0), l.text);
+        let mut job = egui::text::LayoutJob::single_section(name.into(), format);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(100.0);
+        let text = ui.painter().layout_job(job);
+        ui.painter().galley(rect.center_top() + vec2(-text.size().x / 2.0, 82.0), text, l.text);
+        if r.clicked() {
+            if v.files.is_empty() { self.pick() } else { self.say(Msg::Send(id.into())) }
+        }
+    }
+
+    fn footer(&self, ui: &mut Ui, v: &View) {
+        let l = look(ui);
+        if let Some((done, total)) = v.incoming {
+            return card(ui, |ui| {
+                line(ui, "Receiving", bold(14.0), l.text);
+                ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).desired_height(6.0).fill(BLUE));
+                line(ui, &format!("{} of {}", size(done), size(total)), plain(12.0), l.dim);
+            });
+        }
+        let row = |ui: &mut Ui, top: &str, below: &str, add: &mut dyn FnMut(&mut Ui)| {
+            card(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 38.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        add(ui);
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            line(ui, top, bold(14.0), l.text);
+                            line(ui, below, plain(12.0), l.dim);
+                        });
+                    },
+                );
+            });
+        };
+        if let Some(j) = &v.job {
+            let below = match j.state.as_str() {
+                "asking" => format!("Waiting for {}", j.to),
+                _ => format!("{} of {}", size(j.done), size(j.total)),
+            };
+            return row(ui, &summary(&v.files), &below, &mut |ui| {
+                if button(ui, "Cancel", vec2(76.0, 32.0), false) {
+                    self.say(Msg::Cancel);
+                }
+            });
+        }
+        if !v.files.is_empty() {
+            let below = if v.peers.is_empty() { "Ready to send" } else { "Click a device to send" };
+            return row(ui, &summary(&v.files), below, &mut |ui| {
+                if button(ui, "Clear", vec2(60.0, 32.0), false) {
                     self.say(Msg::Clear);
                 }
-            });
-            egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
-                for f in &v.files {
-                    let name = f.file_name().unwrap_or_default().to_string_lossy();
-                    ui.add(egui::Label::new(name).truncate());
+                if button(ui, "Add", vec2(52.0, 32.0), false) {
+                    self.pick();
                 }
             });
         }
-        ui.add_space(8.0);
-        if v.phase != Phase::On {
-            return;
-        }
-        if v.peers.is_empty() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Caut dispozitive…");
-            });
-            ui.label("Pe iPhone: deblocat, AirDrop pe Everyone for 10 Minutes.");
-        } else if v.files.is_empty() {
-            ui.label("Văzute în apropiere:");
-            for (_, name) in &v.peers {
-                ui.label(RichText::new(name).strong());
+        // The layout grows upwards, so the received card ends up above this one.
+        row(ui, "Drop files here", "or right-click, Send to, RustDrop", &mut |ui| {
+            if button(ui, "Choose", vec2(76.0, 32.0), false) {
+                self.pick();
             }
-        } else {
-            ui.label("Trimite către:");
-            for (id, name) in &v.peers {
-                if wide(ui, RichText::new(name).color(Color32::WHITE), Some(RUST)) {
-                    self.say(Msg::Send(id.clone()));
+        });
+        if !v.received.is_empty() {
+            row(ui, &summary(&v.received), "Received in Downloads", &mut |ui| {
+                if button(ui, "Open", vec2(64.0, 32.0), true) {
+                    sys::open(&target(&v.received));
                 }
-            }
+            });
         }
     }
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if self.shared.exit.load(Relaxed) {
-            return ctx.send_viewport_cmd(Cmd::Close);
+        if self.shared.exit.load(Relaxed) || self.shared.close.swap(false, Relaxed) {
+            ctx.send_viewport_cmd(Cmd::Close);
         }
-        if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(Cmd::CancelClose);
-            ctx.send_viewport_cmd(Cmd::Visible(false));
-            self.visible = false;
-        }
-        let mut show = self.shared.show.swap(false, Relaxed);
-        if let Some((right, top)) = self.clicked.lock().unwrap().take() {
-            if self.visible && !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
-                ctx.send_viewport_cmd(Cmd::Visible(false));
-                self.visible = false;
-            } else {
-                show = true;
-                let scale = ctx.pixels_per_point();
-                let at = egui::pos2(right as f32 / scale - SIZE.x, top as f32 / scale - SIZE.y - 48.0);
-                ctx.send_viewport_cmd(Cmd::OuterPosition(at.max(egui::pos2(0.0, 0.0))));
-            }
-        }
-        if show {
-            ctx.send_viewport_cmd(Cmd::Visible(true));
-            ctx.send_viewport_cmd(Cmd::Minimized(false));
+        if self.shared.show.swap(false, Relaxed) {
             ctx.send_viewport_cmd(Cmd::Focus);
-            self.visible = true;
         }
-        let v = self.shared.view.lock().unwrap();
-        let _ = self.tray.set_tooltip(Some(format!("RustDrop: {}", status(&v))));
-        let lit = v.phase != Phase::Off;
-        if lit != self.lit {
-            self.lit = lit;
-            let _ = self.tray.set_icon(Icon::from_resource(if lit { 1 } else { 2 }, None).ok());
-        }
+        self.tray.borrow_mut().update(&self.shared);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let dropped: Vec<std::path::PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().into()).collect());
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let dropped: Vec<std::path::PathBuf> =
+            ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().into()).collect());
         if !dropped.is_empty() {
             self.say(Msg::Add(dropped));
         }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ui.ctx().send_viewport_cmd(Cmd::Close);
+        }
         let v = self.shared.view.lock().unwrap().clone();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).inner_margin(20.0))
-            .show(ui, |ui| self.body(ui, &v));
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(18.0)).show(ui, |ui| {
+            draggable(ui, 64.0);
+            self.header(ui, &v);
+            if !v.asks.is_empty() {
+                return self.ask(ui, &v);
+            }
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                self.footer(ui, &v);
+                ui.add_space(6.0);
+                let size = ui.available_size();
+                ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| self.people(ui, &v));
+            });
+        });
     }
 }

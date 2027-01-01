@@ -1,6 +1,6 @@
 //! Every decision RustDrop takes, with no radio, process or window in it, so it can be tested offline.
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const START: Duration = Duration::from_secs(45);
@@ -51,6 +51,9 @@ pub enum Action {
     StartEngine,
     StopEngine,
     Show,
+    /// Files that came from outside.
+    Mark(Vec<PathBuf>),
+    Notify { title: String, body: String, open: PathBuf },
     Exit,
 }
 
@@ -83,7 +86,7 @@ pub struct View {
     pub job: Option<Job>,
     pub asks: Vec<Ask>,
     pub incoming: Option<(u64, u64)>,
-    pub received: Vec<String>,
+    pub received: Vec<PathBuf>,
 }
 
 pub struct Core {
@@ -103,6 +106,26 @@ pub struct Core {
 
 fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
+}
+
+/// What a click on the notification opens. Anything that could run as a program is only shown in its folder.
+pub fn target(files: &[PathBuf]) -> PathBuf {
+    const OPENABLE: &[&str] = &[
+        "jpg", "jpeg", "png", "gif", "heic", "heif", "webp", "bmp", "tif", "tiff", "mp4", "mov", "m4v", "mp3", "m4a",
+        "wav", "aac", "pdf", "txt", "csv", "docx", "xlsx", "pptx", "zip",
+    ];
+    match files {
+        [one] if one.extension().is_some_and(|e| OPENABLE.iter().any(|o| e.eq_ignore_ascii_case(o))) => one.clone(),
+        [first, ..] => first.parent().unwrap_or(Path::new("")).into(),
+        [] => PathBuf::new(),
+    }
+}
+
+pub fn summary(files: &[PathBuf]) -> String {
+    match files {
+        [one] => one.file_name().unwrap_or_default().to_string_lossy().into(),
+        _ => format!("{} items", files.len()),
+    }
 }
 
 impl Core {
@@ -131,7 +154,7 @@ impl Core {
             Msg::Add(paths) => {
                 let (files, other): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_file());
                 if !other.is_empty() {
-                    self.view.note = "Folderele nu se pot trimite direct. Arhivează-le întâi.".into();
+                    self.view.note = "Folders can't be sent. Compress them to a ZIP first.".into();
                 }
                 for f in files {
                     if !self.view.files.contains(&f) {
@@ -166,7 +189,7 @@ impl Core {
                 }
             }
             Msg::Engine(e) => self.engine(e, now),
-            Msg::EngineDied => self.off("Motorul AirDrop s-a oprit neașteptat.", now),
+            Msg::EngineDied => self.off("AirDrop stopped unexpectedly. Turn it on again.", now),
             Msg::Radio(state) => self.radio = state,
             Msg::Tick(online) => self.online = online,
         }
@@ -184,7 +207,7 @@ impl Core {
 
     fn on(&mut self, wifi: Wifi, now: Instant) {
         if self.radio["radio"].is_null() {
-            self.view.note = "nekodrop nu e instalat sau serviciul lui nu rulează.".into();
+            self.view.note = "nekodrop isn't installed, or its service isn't running.".into();
             return;
         }
         self.view.note.clear();
@@ -200,7 +223,7 @@ impl Core {
         self.ssid = match wifi {
             Wifi::Name(n) => Some(n),
             Wifi::None => None,
-            Wifi::Hidden => return self.on_demand("Windows nu a spus numele rețelei.", now),
+            Wifi::Hidden => return self.on_demand("Windows didn't share the network name.", now),
         };
         self.view.shared = true;
         self.view.phase = Phase::Starting;
@@ -213,7 +236,7 @@ impl Core {
     /// Plan B: Windows loses Wi-Fi, but only until this one transfer is over.
     fn on_demand(&mut self, why: &str, now: Instant) {
         self.view.shared = false;
-        self.view.note = format!("{why} Internetul se întrerupe doar cât durează transferul.");
+        self.view.note = format!("{why} Internet is paused for this transfer only.");
         self.view.phase = Phase::Starting;
         self.deadline = now + START;
         self.wake_at = now;
@@ -247,7 +270,7 @@ impl Core {
             Phase::Off => {}
             Phase::Starting if self.view.shared => {
                 if mode == "concurrent" && fell_back {
-                    self.on_demand("Placa nu poate ține și Wi-Fi-ul acum.", now);
+                    self.on_demand("This card can't keep Wi-Fi on right now.", now);
                 } else if mode == "concurrent" && radio == "on" {
                     if let Some(ssid) = self.ssid.clone() {
                         self.view.phase = Phase::Joining;
@@ -257,7 +280,7 @@ impl Core {
                         self.ready(now);
                     }
                 } else if now > self.deadline {
-                    self.on_demand("Modul simultan nu a pornit.", now);
+                    self.on_demand("Wi-Fi sharing didn't start.", now);
                 }
             }
             Phase::Joining => {
@@ -266,14 +289,14 @@ impl Core {
                 if radio == "on" && self.radio["wifi"] == "connected" && self.online {
                     self.ready(now);
                 } else if fell_back || self.error_cleared && !error.is_empty() || now > self.deadline {
-                    self.on_demand("Nu am putut păstra Wi-Fi-ul.", now);
+                    self.on_demand("Couldn't keep Wi-Fi connected.", now);
                 }
             }
             Phase::Starting => {
                 if mode == "ondemand" && radio == "on" {
                     self.ready(now);
                 } else if now > self.deadline {
-                    self.off("AirDrop nu a pornit. Internetul revine acum.", now);
+                    self.off("AirDrop didn't start. Wi-Fi is coming back.", now);
                 } else if mode == "ondemand" && matches!(radio.as_str(), "off" | "error") && now >= self.wake_at {
                     self.wake_at = now + Duration::from_secs(5);
                     self.radio(json!({"do": "wake"}));
@@ -284,7 +307,7 @@ impl Core {
                 if fine {
                     self.lost_at = None;
                 } else if now.duration_since(*self.lost_at.get_or_insert(now)) > OFFLINE && !self.busy() {
-                    self.off("Internetul a căzut, așa că am dat placa înapoi lui Windows.", now);
+                    self.off("Internet dropped, so RustDrop turned itself off.", now);
                 }
             }
             Phase::On => {
@@ -292,7 +315,7 @@ impl Core {
                     self.deadline = self.deadline.max(now + RETRY);
                 }
                 if now > self.deadline {
-                    self.off("S-a oprit singur, ca să revină internetul.", now);
+                    self.off("Turned off by itself so Wi-Fi can come back.", now);
                 } else if now >= self.touch_at {
                     self.touch_at = now + Duration::from_secs(20);
                     self.radio(json!({"do": "touch"}));
@@ -302,7 +325,7 @@ impl Core {
                 let done = radio == "off" && mode == "off";
                 if done || now > self.deadline {
                     if !done {
-                        self.view.note = "Placa nu a confirmat oprirea. Verifică Wi-Fi-ul.".into();
+                        self.view.note = "The Wi-Fi card didn't confirm. Check your connection.".into();
                     }
                     self.view.phase = Phase::Off;
                     if self.quitting {
@@ -372,14 +395,23 @@ impl Core {
             }
             "stored" => {
                 self.view.incoming = None;
-                self.view.received =
-                    e["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(Into::into)).collect();
-                self.view.note = "Primit în Downloads.".into();
+                let folder = text(&e, "folder");
+                let folder = Path::new(folder.strip_prefix(r"\\?\").unwrap_or(&folder));
+                let names = e["names"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                let files: Vec<PathBuf> = names.map(|n| folder.join(n)).collect();
+                self.view.note.clear();
+                self.view.received = files.clone();
+                self.out.push(Action::Mark(files.clone()));
+                self.out.push(Action::Notify {
+                    title: "Received".into(),
+                    body: summary(&files),
+                    open: target(&files),
+                });
                 self.finished(true, now);
             }
             "lost" => {
                 self.view.incoming = None;
-                self.view.note = "Primirea s-a întrerupt. Încearcă din nou.".into();
+                self.view.note = "The transfer was interrupted. Try again.".into();
                 self.finished(false, now);
             }
             "send" => {
@@ -389,17 +421,22 @@ impl Core {
                 job.total = e["total"].as_u64().unwrap_or(job.total);
                 let to = job.to.clone();
                 let note = match job.state.as_str() {
-                    "sent" => format!("Trimis către {to}."),
-                    "declined" => format!("{to} a refuzat."),
-                    "cancelled" => "Trimitere anulată.".into(),
-                    "failed" | "refused" => format!("Nu a mers ({}). Încearcă din nou.", text(&e, "reason")),
+                    "sent" => format!("Sent to {to}"),
+                    "declined" => format!("{to} declined"),
+                    "cancelled" => "Canceled".into(),
+                    "failed" | "refused" => format!("Couldn't send ({}). Try again.", text(&e, "reason")),
                     _ => return,
                 };
                 let ok = job.state == "sent";
                 self.view.note = note;
                 self.view.job = None;
                 if ok {
-                    self.view.files.clear();
+                    let files = std::mem::take(&mut self.view.files);
+                    self.out.push(Action::Notify {
+                        title: self.view.note.clone(),
+                        body: summary(&files),
+                        open: target(&files),
+                    });
                 }
                 self.finished(ok, now);
             }
@@ -564,6 +601,31 @@ mod tests {
         assert!(!out.iter().any(|a| matches!(a, Action::Radio(v) if v["do"] != "client-open")), "{out:?}");
         assert_eq!((s.phase(), s.core.view.shared), (Phase::On, true));
         assert!(mode(&s.go(Msg::Off), "off"));
+    }
+
+    #[test]
+    fn a_click_opens_documents_but_never_programs() {
+        let open = |names: &[&str]| target(&names.iter().map(|n| Path::new(r"C:\d").join(n)).collect::<Vec<_>>());
+        assert_eq!(open(&["a.JPG"]), Path::new(r"C:\d\a.JPG"));
+        for risky in ["a.exe", "a.jpg.lnk", "a.html", "a", "a.ps1"] {
+            assert_eq!(open(&[risky]), Path::new(r"C:\d"), "{risky}");
+        }
+        assert_eq!(open(&["a.jpg", "b.jpg"]), Path::new(r"C:\d"));
+    }
+
+    #[test]
+    fn transfers_notify_only_when_they_succeed() {
+        let notified = |out: &[Action]| out.iter().any(|a| matches!(a, Action::Notify { .. }));
+        for (state, want) in [("sent", true), ("failed", false), ("declined", false)] {
+            let mut s = Sim::shared();
+            s.send();
+            assert_eq!(notified(&s.go(Msg::Engine(json!({"event": "send", "id": "s1", "state": state})))), want);
+        }
+        let mut s = Sim::shared();
+        let out = s.go(Msg::Engine(json!({"event": "stored", "folder": r"\\?\C:\d", "names": ["a.jpg"]})));
+        let file = PathBuf::from(r"C:\d\a.jpg");
+        assert!(out.contains(&Action::Mark(vec![file.clone()])));
+        assert!(out.contains(&Action::Notify { title: "Received".into(), body: "a.jpg".into(), open: file }));
     }
 
     #[test]

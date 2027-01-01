@@ -1,32 +1,62 @@
-# RustDrop
+<p align="center"><img src="assets/on.png" width="112" alt="RustDrop icon"></p>
+<h1 align="center">RustDrop</h1>
+<p align="center">AirDrop for your PC. Send photos and files to an iPhone, and get them back.</p>
 
-Trimite și primește fișiere prin AirDrop între Windows și iPhone.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/app-dark.png">
+  <img src="docs/app-light.png" alt="RustDrop choosing a device, sending a video, and asking before it receives a photo">
+</picture>
 
-- **Send to → RustDrop** din Explorer, sau tragi fișierele în fereastră.
-- **Iconiță lângă ceas**: un clic deschide fereastra cu butonul de pornire.
-- **Nimic nu se primește fără acordul tău.** Fișierele ajung în Downloads.
+## Install
 
-## De ce ai nevoie
+1. Install [nekodrop](https://github.com/zheznanohana/nekodrop/releases) 3.9.4, the free driver that speaks AirDrop. Check there that it supports your Wi-Fi card.
+2. Download `RustDrop-Setup.exe` from [Releases](../../releases/latest) and open it.
 
-Windows 11 și [nekodrop](https://github.com/zheznanohana/nekodrop) 3.9.4 instalat, cu o placă Wi-Fi pe care o suportă.
-RustDrop este interfața; partea radio (AWDL) și motorul AirDrop sunt ale nekodrop (GPL-2.0), folosite ca programe separate.
-În nekodrop, închide fereastra lui din iconiță, altfel PC-ul apare de două ori pe iPhone.
+The installer isn't code-signed, so Windows may warn about an unknown publisher.
 
-## Ce se întâmplă cu internetul
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/setup-dark.png">
+  <img src="docs/setup-light.png" alt="The six pages of the RustDrop installer">
+</picture>
 
-1. La pornire, RustDrop cere nekodrop să țină Wi-Fi-ul și AirDrop-ul pe aceeași placă. Internetul se întrerupe scurt la pornire și la oprire, nu și în timpul transferului.
-2. Dacă rețeaua nu se poate reconecta așa, trece singur pe planul B: internetul e oprit doar cât durează un transfer, apoi RustDrop se oprește singur. Dacă nu se trimite nimic, se oprește după 2 minute.
-3. Dacă internetul cade mai mult de 30 de secunde cât e pornit, dă placa înapoi lui Windows.
+## How it works
 
-## Instalare
+**Send.** Right-click a file, choose **Send to**, then **RustDrop**. On Windows 11, Send to is under **Show more options**. Click your iPhone when it appears. You can also drop files on the window.
+
+**Receive.** Click the RustDrop icon by the clock and turn it on. On your iPhone, tap **Share**, **AirDrop**, **RustDrop**. Nothing is saved until you accept.
+
+**Open.** A notification tells you when a transfer is done. Click it to open the file. Programs and other risky file types open their folder instead, and everything you receive is marked as downloaded from outside.
+
+On the iPhone, set AirDrop to **Everyone for 10 Minutes**. If the PC shows up twice, quit the nekodrop window from its own tray icon.
+
+## What happens to your Wi-Fi
+
+AirDrop needs the same Wi-Fi card that keeps you online.
+
+1. RustDrop first asks nekodrop to do both jobs at once. Internet pauses briefly when RustDrop turns on or off. This mode hasn't been confirmed on real hardware with RustDrop yet.
+2. If your network can't share the card, internet pauses for one transfer. RustDrop then turns itself off and Wi-Fi comes back. It also turns off after two minutes without a transfer.
+3. If internet stays down for 30 seconds while RustDrop is on, it gives the card back to Windows.
+
+## Light on your PC
+
+| RustDrop 0.2.0, AirDrop off | CPU | Private memory |
+|---|---|---|
+| Waiting by the clock | 0.0% | 2.5 MB |
+| Window open | 0.0% | 59 MB |
+
+Measured on one Windows 11 PC with 16 threads, over 10 to 20 seconds. nekodrop's own service and app are not included.
+
+## Build it yourself
 
 ```powershell
 cargo build --release
-.\target\release\rustdrop.exe --install
+.\target\release\rustdrop.exe
 ```
 
-`--install` copiază programul în `%LOCALAPPDATA%\Programs\RustDrop` și adaugă scurtăturile. `--uninstall` scoate scurtăturile.
+Run from anywhere but its installed folder, the program is its own installer. `--install` installs without the pages. To remove RustDrop, use **Settings, Apps**.
 
-## Teste
+`cargo test` checks the logic. `cargo test -- --include-ignored` also sends a real file between two nekodrop engines, without using the radio.
 
-`cargo test` verifică logica. `cargo test -- --include-ignored` face și un transfer real între două motoare nekodrop, fără radio.
+## Credits
+
+The radio and the AirDrop engine are [nekodrop](https://github.com/zheznanohana/nekodrop)'s (GPL-2.0), run as separate programs. RustDrop's own code is under the [MIT License](LICENSE). AirDrop and iPhone are trademarks of Apple Inc. RustDrop is not affiliated with Apple.

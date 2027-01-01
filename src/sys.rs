@@ -10,25 +10,29 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 use std::{io, thread};
-use windows::core::{w, Interface, HSTRING};
+use windows::core::{w, Interface, HSTRING, PWSTR};
+use windows::Data::Xml::Dom::XmlDocument;
+use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WiFi::*;
 use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Pipes::*;
+use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const SERVICE: &str = r"\\.\pipe\nekodrop";
-const OWN: &str = r"\\.\pipe\RustDrop";
+const OWN: &str = if cfg!(test) { r"\\.\pipe\RustDrop-test" } else { r"\\.\pipe\RustDrop" };
 pub const ENGINE: &str = r"C:\Program Files\nekodrop\nekodrop-engine.exe";
 const NO_WINDOW: u32 = 0x0800_0000;
 
-fn open_pipe(path: &str, write: bool) -> io::Result<File> {
+fn open_pipe(path: &str) -> io::Result<File> {
     let mut last = None;
     for _ in 0..20 {
         // The server is briefly without a free instance after each connection.
-        match OpenOptions::new().read(!write || path == SERVICE).write(write).open(path) {
+        match OpenOptions::new().read(path == SERVICE).write(true).open(path) {
             Ok(f) => return Ok(f),
             Err(e) if e.kind() == io::ErrorKind::NotFound && path == OWN => return Err(e),
             Err(e) => last = Some(e),
@@ -40,7 +44,7 @@ fn open_pipe(path: &str, write: bool) -> io::Result<File> {
 
 /// Own handle per command: a write on the event handle would wait behind its blocked read.
 pub fn radio(command: &Value) -> io::Result<()> {
-    let mut f = open_pipe(SERVICE, true)?;
+    let mut f = open_pipe(SERVICE)?;
     writeln!(f, "{command}")?;
     f.sync_all()?; // returns once the service has read it
     thread::sleep(Duration::from_millis(50)); // it drops what it has read but not handled when we leave
@@ -49,7 +53,7 @@ pub fn radio(command: &Value) -> io::Result<()> {
 
 pub fn watch_radio(tx: Sender<Msg>) {
     thread::spawn(move || loop {
-        if let Ok(f) = open_pipe(SERVICE, false) {
+        if let Ok(f) = File::open(SERVICE) {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
                 match serde_json::from_str::<Value>(&line) {
                     Ok(v) if v["event"] == "state" => {
@@ -62,7 +66,7 @@ pub fn watch_radio(tx: Sender<Msg>) {
             }
         }
         let _ = tx.send(Msg::Radio(Value::Null));
-        thread::sleep(Duration::from_secs(2));
+        thread::sleep(Duration::from_secs(3));
     });
 }
 
@@ -166,9 +170,28 @@ pub fn downloads() -> PathBuf {
     folder(&FOLDERID_Downloads)
 }
 
+fn tell(message: Value) -> bool {
+    open_pipe(OWN).and_then(|mut f| f.write_all(message.to_string().as_bytes())).is_ok()
+}
+
 /// Hands the files to a RustDrop that is already running. False when there is none.
 pub fn hand_over(files: &[PathBuf]) -> bool {
-    open_pipe(OWN, true).and_then(|mut f| f.write_all(json!(files).to_string().as_bytes())).is_ok()
+    tell(json!(files))
+}
+
+/// Closes a running RustDrop, which first gives the Wi-Fi card back.
+fn quit_running() -> io::Result<()> {
+    if !tell(json!("quit")) {
+        return Ok(());
+    }
+    for _ in 0..120 {
+        thread::sleep(Duration::from_millis(500));
+        if matches!(std::fs::metadata(OWN), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            thread::sleep(Duration::from_millis(500)); // the file is unlocked just after the pipe goes
+            return Ok(());
+        }
+    }
+    Err(io::Error::other("RustDrop is still running. Quit it from its tray icon and try again."))
 }
 
 /// Receives files from later "Send to" clicks. Only this Windows user can write to the pipe.
@@ -191,6 +214,8 @@ pub fn listen(tx: Sender<Msg>) -> windows::core::Result<()> {
         let _ = f.read_to_string(&mut text);
         if let Ok(files) = serde_json::from_str::<Vec<PathBuf>>(&text) {
             let _ = tx.send(Msg::Add(files));
+        } else if text == "\"quit\"" {
+            let _ = tx.send(Msg::Quit);
         }
         match ahead {
             Ok(h) => next = h.0 as usize,
@@ -204,35 +229,121 @@ fn shortcuts() -> [PathBuf; 2] {
     [folder(&FOLDERID_SendTo).join("RustDrop.lnk"), folder(&FOLDERID_Programs).join("RustDrop.lnk")]
 }
 
-/// Copies the program to the user's own Programs folder and adds "Send to" and Start menu entries.
+pub fn home() -> PathBuf {
+    folder(&FOLDERID_UserProgramFiles).join("RustDrop").join("rustdrop.exe")
+}
+
+pub fn nekodrop_ready() -> bool {
+    Path::new(ENGINE).exists()
+}
+
+fn set(key: &str, name: &str, value: &str) -> windows::core::Result<()> {
+    let text = HSTRING::from(value);
+    unsafe {
+        let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+        RegSetKeyValueW(HKEY_CURRENT_USER, &key, &name, REG_SZ.0, Some(text.as_ptr() as _), text.len() as u32 * 2 + 2).ok()
+    }
+}
+
+const NOTIFIER: &str = r"Software\Classes\AppUserModelId\RustDrop";
+const LISTED: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustDrop";
+
+/// Copies the program to the user's own Programs folder and adds "Send to", Start menu and Settings entries.
 pub fn install() -> Result<PathBuf, Box<dyn std::error::Error>> {
     com();
-    let dir = folder(&FOLDERID_UserProgramFiles).join("RustDrop");
-    std::fs::create_dir_all(&dir)?;
-    let exe = dir.join("rustdrop.exe");
+    let exe = home();
+    std::fs::create_dir_all(exe.parent().unwrap())?;
     let me = std::env::current_exe()?;
     if me != exe {
+        quit_running()?;
         std::fs::copy(me, &exe)?;
     }
+    let icon = exe.with_file_name("rustdrop.png");
+    std::fs::write(&icon, include_bytes!("../assets/on.png"))?;
     for link in shortcuts() {
         unsafe {
             let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             l.SetPath(&HSTRING::from(exe.as_path()))?;
-            l.SetDescription(w!("Trimite prin AirDrop"))?;
+            l.SetDescription(w!("Send with AirDrop"))?;
             l.cast::<IPersistFile>()?.Save(&HSTRING::from(link.as_path()), true)?;
         }
     }
+    let path = exe.display().to_string();
+    set(NOTIFIER, "DisplayName", "RustDrop")?;
+    set(NOTIFIER, "IconUri", &icon.display().to_string())?;
+    set(LISTED, "DisplayName", "RustDrop")?;
+    set(LISTED, "DisplayVersion", env!("CARGO_PKG_VERSION"))?;
+    set(LISTED, "DisplayIcon", &path)?;
+    set(LISTED, "Publisher", "RustDrop")?;
+    set(LISTED, "UninstallString", &format!("\"{path}\" --uninstall"))?;
     Ok(exe)
 }
 
-/// The program cannot delete itself while it runs, so its folder is left to the user.
-pub fn uninstall() -> io::Result<()> {
+/// Removes everything `install` added. Received files and nekodrop stay.
+pub fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
+    quit_running()?;
     for link in shortcuts() {
         if link.exists() {
             std::fs::remove_file(link)?;
         }
     }
+    for key in [NOTIFIER, LISTED] {
+        let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) };
+    }
+    let exe = home();
+    let _ = std::fs::remove_file(exe.with_file_name("rustdrop.png"));
+    // A running program cannot delete itself. rmdir only takes an empty folder.
+    let (file, dir) = (exe.display(), exe.parent().unwrap().display());
+    Command::new("cmd")
+        .raw_arg(format!("/d /c ping -n 3 127.0.0.1 >nul & del \"{file}\" & rmdir \"{dir}\""))
+        .current_dir(std::env::temp_dir())
+        .creation_flags(NO_WINDOW)
+        .spawn()?;
     Ok(())
+}
+
+/// Marks received files as coming from outside, as a browser does, so Windows and Office open them with care.
+pub fn mark(file: &Path) -> io::Result<()> {
+    let mut stream = file.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+/// A file, a folder, a program or a web page, as a double-click would.
+pub fn open(what: &Path) {
+    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(what), None, None, SW_SHOWNORMAL) };
+}
+
+fn url(path: &Path) -> String {
+    let mut buffer = [0u16; 2084];
+    let mut len = buffer.len() as u32;
+    let made = unsafe { UrlCreateFromPathW(&HSTRING::from(path), PWSTR(buffer.as_mut_ptr()), &mut len, 0) };
+    if made.is_ok() { String::from_utf16_lossy(&buffer[..len as usize]) } else { String::new() }
+}
+
+/// File and device names come from other people: they must stay text inside the notification's XML.
+fn xml(text: &str) -> String {
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    clean.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn toast(title: &str, body: &str, open: &Path) -> String {
+    let link = xml(&url(open));
+    let picture = open.extension().is_some_and(|e| ["jpg", "jpeg", "png"].iter().any(|p| e.eq_ignore_ascii_case(p)));
+    let image = if picture { format!("<image placement=\"appLogoOverride\" src=\"{link}\"/>") } else { String::new() };
+    let (title, body) = (xml(title), xml(body));
+    format!(
+        "<toast activationType=\"protocol\" launch=\"{link}\"><visual><binding template=\"ToastGeneric\">\
+         <text>{title}</text><text>{body}</text>{image}</binding></visual></toast>"
+    )
+}
+
+/// Windows itself opens the file on a click, even after RustDrop has quit.
+pub fn notify(title: &str, body: &str, open: &Path) -> windows::core::Result<()> {
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(toast(title, body, open)))?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("RustDrop"))?
+        .Show(&ToastNotification::CreateToastNotification(&doc)?)
 }
 
 #[cfg(test)]
@@ -303,7 +414,7 @@ mod tests {
     #[test]
     fn a_second_start_hands_its_files_over() {
         let (tx, rx) = channel();
-        assert!(!hand_over(&["x".into()]), "close RustDrop before running the tests");
+        assert!(!hand_over(&["x".into()]));
         listen(tx.clone()).unwrap();
         assert!(listen(tx).is_err(), "only one RustDrop may own the pipe");
         for name in ["a b.txt", "poză.jpg"] {
@@ -311,5 +422,27 @@ mod tests {
             let Ok(Msg::Add(files)) = rx.recv_timeout(Duration::from_secs(5)) else { panic!("nothing arrived") };
             assert_eq!(files, [PathBuf::from(name)]);
         }
+    }
+
+    #[test]
+    fn hostile_names_stay_text_in_a_notification() {
+        let evil = "a\"/><action x='1'>&\u{7}.jpg";
+        let doc = XmlDocument::new().unwrap();
+        doc.LoadXml(&HSTRING::from(toast(evil, evil, &Path::new(r"C:\d").join("poză & #1%.jpg")))).unwrap();
+        assert_eq!(doc.GetElementsByTagName(&"action".into()).unwrap().Length().unwrap(), 0);
+        let text = doc.GetElementsByTagName(&"text".into()).unwrap().Item(0).unwrap().InnerText().unwrap();
+        assert_eq!(text, evil.replace('\u{7}', ""));
+        let link = doc.DocumentElement().unwrap().GetAttribute(&"launch".into()).unwrap().to_string_lossy();
+        assert!(link.starts_with("file:///C:/d/") && link.contains("%23") && link.contains("%25"), "{link}");
+    }
+
+    #[test]
+    fn marking_keeps_the_file() {
+        let f = std::env::temp_dir().join(format!("rustdrop-mark-{}.txt", std::process::id()));
+        std::fs::write(&f, "x").unwrap();
+        mark(&f).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "x");
+        assert!(std::fs::read_to_string(format!("{}:Zone.Identifier", f.display())).unwrap().contains("ZoneId=3"));
+        std::fs::remove_file(f).unwrap();
     }
 }
