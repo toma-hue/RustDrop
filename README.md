@@ -42,7 +42,7 @@ AirDrop needs the same Wi-Fi card that keeps you online.
 | RustDrop 0.2.0, AirDrop off | CPU | Private memory |
 |---|---|---|
 | Waiting by the clock | 0.0% | 2.5 MB |
-| Window open | 0.0% | 59 MB |
+| Window open | 0.0% | 60 MB |
 
 Measured on one Windows 11 PC with 16 threads, over 10 to 20 seconds. nekodrop's own service and app are not included.
 
