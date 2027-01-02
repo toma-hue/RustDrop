@@ -25,7 +25,9 @@ Uses AirDrop. It needs the PC's Wi-Fi card for itself, so internet can pause.
 1. Download `RustDrop-Setup.exe` from [Releases](../../releases/latest) and open it. Android is ready after this step.
 2. For iPhone, also install [nekodrop](https://github.com/zheznanohana/nekodrop/releases) 3.9.4, the free driver that speaks AirDrop. Check there that it supports your Wi-Fi card.
 
-The installer isn't code-signed, so Windows may warn about an unknown publisher. When you first turn on Android, Windows may also ask which networks RustDrop can use. Allow both kinds, or phones can't send to this PC.
+The installer isn't code-signed, so Windows may say **Windows protected your PC**. Click **More info**, then **Run anyway**. Smart App Control, if it's on, blocks unsigned programs with no such choice.
+
+After installing, RustDrop's icon is by the clock, often behind the **^** arrow. When you first turn on Android, Windows may also ask which networks RustDrop can use. Allow both kinds, or phones can't send to this PC.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/setup-dark.png">

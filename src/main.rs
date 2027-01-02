@@ -1,4 +1,8 @@
 #![windows_subsystem = "windows"]
+// RUSTFLAGS replaces .cargo/config.toml, and then RustDrop only starts on PCs with Visual C++ installed.
+#[cfg(not(any(debug_assertions, target_feature = "crt-static")))]
+compile_error!("add -C target-feature=+crt-static to RUSTFLAGS");
+
 mod core;
 mod look;
 mod paint;

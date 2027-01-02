@@ -248,6 +248,13 @@ fn set(key: &str, name: &str, value: &str) -> windows::core::Result<()> {
 const NOTIFIER: &str = r"Software\Classes\AppUserModelId\RustDrop";
 const LISTED: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustDrop";
 
+/// A plain copy would keep the download mark, and Windows could block the installed program again at every start.
+fn place(from: &Path, to: &Path) -> io::Result<()> {
+    let new = to.with_extension("new");
+    std::fs::write(&new, std::fs::read(from)?)?;
+    std::fs::rename(new, to)
+}
+
 /// Copies the program to the user's own Programs folder and adds "Send to", Start menu and Settings entries.
 pub fn install() -> Result<PathBuf, Box<dyn std::error::Error>> {
     com();
@@ -256,7 +263,7 @@ pub fn install() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let me = std::env::current_exe()?;
     if me != exe {
         quit_running()?;
-        std::fs::copy(me, &exe)?;
+        place(&me, &exe)?;
     }
     let icon = exe.with_file_name("rustdrop.png");
     std::fs::write(&icon, include_bytes!("../assets/on.png"))?;
@@ -459,5 +466,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "x");
         assert!(std::fs::read_to_string(format!("{}:Zone.Identifier", f.display())).unwrap().contains("ZoneId=3"));
         std::fs::remove_file(f).unwrap();
+    }
+
+    #[test]
+    fn installing_drops_the_download_mark() {
+        let dir = std::env::temp_dir();
+        let [from, to] = ["a", "b"].map(|n| dir.join(format!("rustdrop-place-{n}-{}.exe", std::process::id())));
+        for (f, text) in [(&from, "new"), (&to, "old")] {
+            std::fs::write(f, text).unwrap();
+            mark(f).unwrap();
+        }
+        place(&from, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "new");
+        assert!(std::fs::metadata(format!("{}:Zone.Identifier", to.display())).is_err());
+        [from, to].iter().for_each(|f| std::fs::remove_file(f).unwrap());
     }
 }
